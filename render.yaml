@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: heigou-tiandi-api
+    runtime: docker
+    plan: free
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11
+    healthCheckPath: /health
