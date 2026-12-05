@@ -40,6 +40,13 @@ COS_REGION = os.getenv("COS_REGION", "")      # 如 ap-guangzhou
 COS_BUCKET = os.getenv("COS_BUCKET", "")      # 如 heigou-1300000000
 COS_TASKS_KEY = "state/tasks.json"            # 任务记录在桶里的位置
 COS_PPT_PREFIX = "ppts/"                      # PPT 文件前缀
+COS_POSTS_KEY = "state/posts.json"            # Diary 动态记录
+COS_FEED_PREFIX = "feed/images/"              # Diary 图片前缀
+DIARY_PASSWORD = os.getenv("DIARY_PASSWORD", "")  # Diary 发布/删除密码 (Render 环境变量)
+FEED_IMG_DIR = Path("feed_images")            # 未配置 COS 时的本地回退目录
+FEED_IMG_DIR.mkdir(exist_ok=True)
+MAX_IMG_SIZE = 10 * 1024 * 1024               # 单张图片 10MB
+ALLOWED_IMG = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 
 _cos_client = None
 _cos_tried = False
@@ -523,6 +530,135 @@ async def delete_job(job_id: str):
     
     task_store.delete(job_id)
     return {"success": True, "message": "已删除"}
+
+
+# ============ Diary 动态 (朋友圈风格, 持久化到 COS) ============
+class PostsStore:
+    def __init__(self, path: Path):
+        self.path = path
+        self._posts = []
+        if self.path.exists():
+            try:
+                self._posts = json.loads(self.path.read_text("utf-8"))
+            except Exception:
+                self._posts = []
+        elif cos_download(COS_POSTS_KEY, self.path):
+            # 实例重启磁盘被清空 -> 从 COS 恢复
+            try:
+                self._posts = json.loads(self.path.read_text("utf-8"))
+                print("[COS] 已从云端恢复 %d 条 Diary 动态" % len(self._posts))
+            except Exception:
+                self._posts = []
+
+    def _save(self):
+        self.path.write_text(json.dumps(self._posts, ensure_ascii=False, indent=2), "utf-8")
+        cos_upload(self.path, COS_POSTS_KEY)
+
+    def list(self):
+        return sorted(self._posts, key=lambda p: p.get("id", 0), reverse=True)
+
+    def add(self, text: str, images: List[str]) -> dict:
+        post = {
+            "id": int(datetime.now().timestamp() * 1000),
+            "text": text,
+            "images": images,
+            "time": datetime.now().isoformat()
+        }
+        self._posts.append(post)
+        self._save()
+        return post
+
+    def delete(self, post_id: int) -> Optional[dict]:
+        for p in self._posts:
+            if p.get("id") == post_id:
+                self._posts.remove(p)
+                self._save()
+                return p
+        return None
+
+
+posts_store = PostsStore(Path("posts.json"))
+
+
+def _check_diary_pwd(password: str):
+    if not DIARY_PASSWORD:
+        raise HTTPException(status_code=503, detail="后端未配置 DIARY_PASSWORD")
+    if password != DIARY_PASSWORD:
+        raise HTTPException(status_code=403, detail="密码错误")
+
+
+class PostCreate(BaseModel):
+    text: str = ""
+    images: List[str] = []
+    password: str = ""
+
+
+@app.get("/api/posts")
+async def list_posts():
+    """获取动态列表 (新的在前)"""
+    return {"success": True, "posts": posts_store.list()}
+
+
+@app.post("/api/posts")
+async def create_post(body: PostCreate):
+    """发布动态 (需密码)"""
+    _check_diary_pwd(body.password)
+    if not body.text.strip() and not body.images:
+        raise HTTPException(status_code=400, detail="内容为空")
+    post = posts_store.add(body.text.strip(), body.images[:9])
+    return {"success": True, "post": post}
+
+
+@app.delete("/api/posts/{post_id}")
+async def delete_post(post_id: int, password: str = ""):
+    """删除动态 (需密码), 同步删除 COS 里的图片"""
+    _check_diary_pwd(password)
+    post = posts_store.delete(post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="动态不存在")
+    for u in post.get("images", []):
+        if "/api/diary/img/" in u:
+            cos_delete(COS_FEED_PREFIX + u.rsplit("/api/diary/img/", 1)[1])
+    return {"success": True, "message": "已删除"}
+
+
+@app.post("/api/diary/images")
+async def diary_upload_image(file: UploadFile = File(...), password: str = Form("")):
+    """上传动态配图 -> COS feed/images/, 返回可访问的图片地址"""
+    _check_diary_pwd(password)
+    ext = Path(file.filename or "x.jpg").suffix.lower()
+    if ext not in ALLOWED_IMG:
+        raise HTTPException(status_code=400, detail="只支持 jpg/jpeg/png/webp/gif 图片")
+    data = await file.read()
+    if len(data) > MAX_IMG_SIZE:
+        raise HTTPException(status_code=413, detail="图片超过 10MB 限制")
+
+    name = uuid.uuid4().hex[:12] + ext
+    c = cos_client()
+    if c:
+        try:
+            c.put_object(Bucket=COS_BUCKET, Key=COS_FEED_PREFIX + name, Body=data)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail="COS 上传失败: %s" % e)
+    else:
+        # 未配置 COS: 存本地 (重启会丢, 仅兜底)
+        (FEED_IMG_DIR / name).write_bytes(data)
+    return {"success": True, "url": "/api/diary/img/" + name}
+
+
+@app.get("/api/diary/img/{name}")
+async def diary_image(name: str):
+    """取动态配图: 重定向到 COS 预签名地址 (私有桶也能看)"""
+    if "/" in name or ".." in name:
+        raise HTTPException(status_code=400, detail="非法文件名")
+    url = cos_presigned_url(COS_FEED_PREFIX + name, expires=3600)
+    if url:
+        from fastapi.responses import RedirectResponse
+        return RedirectResponse(url)
+    p = FEED_IMG_DIR / name
+    if p.exists():
+        return FileResponse(p)
+    raise HTTPException(status_code=404, detail="图片不存在")
 
 
 if __name__ == "__main__":
