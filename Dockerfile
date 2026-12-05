@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     pandoc \
     imagemagick \
     libreoffice-writer \
+    chromium \
     fonts-noto-cjk \
     fonts-wqy-zenhei \
     fonts-wqy-microhei \
@@ -23,6 +24,9 @@ RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
 
 # 验证安装
 RUN pandoc --version && marp --version && convert --version
+
+# marp 生成 PPTX 需要浏览器；容器内以 root 运行时 marp-cli 会自动加 --no-sandbox
+ENV CHROME_PATH=/usr/bin/chromium
 
 # 设置工作目录
 WORKDIR /app

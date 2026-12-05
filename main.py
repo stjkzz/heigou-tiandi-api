@@ -175,7 +175,7 @@ def run_conversion(task_id: str, word_path: Path, bg_path: Optional[Path], outpu
         task_store.update(
             task_id,
             status="failed",
-            msg=str(e)[:100],
+            msg=str(e)[:500],
             error=str(e),
             completed_at=datetime.now().isoformat()
         )
