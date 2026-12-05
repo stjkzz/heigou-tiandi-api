@@ -130,6 +130,14 @@ def run_conversion(task_id: str, word_path: Path, bg_path: Optional[Path], outpu
         # 复制背景图作为 cover-bg.jpg
         if bg_path and bg_path.exists():
             shutil.copy2(bg_path, work_dir / "cover-bg.jpg")
+        else:
+            # 用户未指定封面: 从图池随机抽一张 (排除其他用户上传的 custom_* 封面)
+            import random
+            pool = [f for f in BG_DIR.iterdir()
+                    if f.suffix.lower() in ALLOWED_BG and not f.name.startswith('custom_')]
+            if pool:
+                pick = random.choice(pool)
+                shutil.copy2(pick, work_dir / "cover-bg.jpg")
         
         # 运行转换脚本
         task_store.update(task_id, progress=40, msg="正在转换内容...")
