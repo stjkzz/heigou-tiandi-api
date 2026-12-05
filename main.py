@@ -32,6 +32,92 @@ TASKS_FILE = Path("tasks.json")
 MAX_FILE_SIZE = 5 * 1024 * 1024  # 5MB
 ALLOWED_BG = {".jpg", ".jpeg", ".png", ".webp"}
 
+# ---- 腾讯云 COS (对象存储, 持久化 PPT 和任务记录) ----
+# 在 Render 控制台配置以下环境变量; 不配置则回退本地临时存储(重启丢失)
+COS_SECRET_ID = os.getenv("COS_SECRET_ID", "")
+COS_SECRET_KEY = os.getenv("COS_SECRET_KEY", "")
+COS_REGION = os.getenv("COS_REGION", "")      # 如 ap-guangzhou
+COS_BUCKET = os.getenv("COS_BUCKET", "")      # 如 heigou-1300000000
+COS_TASKS_KEY = "state/tasks.json"            # 任务记录在桶里的位置
+COS_PPT_PREFIX = "ppts/"                      # PPT 文件前缀
+
+_cos_client = None
+_cos_tried = False
+
+
+def cos_client():
+    """懒加载 COS 客户端; 未配置或初始化失败返回 None (调用方回退本地存储)"""
+    global _cos_client, _cos_tried
+    if _cos_tried:
+        return _cos_client
+    _cos_tried = True
+    if not (COS_SECRET_ID and COS_SECRET_KEY and COS_REGION and COS_BUCKET):
+        return None
+    try:
+        from qcloud_cos import CosConfig, CosS3Client
+        cfg = CosConfig(Region=COS_REGION, SecretId=COS_SECRET_ID,
+                        SecretKey=COS_SECRET_KEY, Scheme="https")
+        _cos_client = CosS3Client(cfg)
+        print("[COS] 已连接腾讯云对象存储: %s (%s)" % (COS_BUCKET, COS_REGION))
+    except Exception as e:
+        print("[COS] 初始化失败, 回退本地存储: %s" % e)
+        _cos_client = None
+    return _cos_client
+
+
+def cos_upload(local_path: Path, key: str) -> bool:
+    c = cos_client()
+    if not c:
+        return False
+    try:
+        with open(local_path, "rb") as f:
+            c.put_object(Bucket=COS_BUCKET, Key=key, Body=f)
+        return True
+    except Exception as e:
+        print("[COS] 上传失败 %s: %s" % (key, e))
+        return False
+
+
+def cos_download(key: str, local_path: Path) -> bool:
+    c = cos_client()
+    if not c:
+        return False
+    try:
+        r = c.get_object(Bucket=COS_BUCKET, Key=key)
+        local_path.write_bytes(r["Body"].get_raw_stream().read())
+        return True
+    except Exception:
+        return False
+
+
+def cos_delete(key: str):
+    c = cos_client()
+    if not c:
+        return
+    try:
+        c.delete_object(Bucket=COS_BUCKET, Key=key)
+    except Exception as e:
+        print("[COS] 删除失败 %s: %s" % (key, e))
+
+
+def cos_presigned_url(key: str, filename: str = "", expires: int = 3600) -> Optional[str]:
+    """生成带下载文件名的预签名 URL (私有桶也能直接下载)"""
+    c = cos_client()
+    if not c:
+        return None
+    try:
+        from urllib.parse import quote
+        params = {}
+        if filename:
+            params["response-content-disposition"] = \
+                "attachment; filename*=utf-8''" + quote(filename)
+        return c.get_presigned_download_url(
+            Bucket=COS_BUCKET, Key=key, Expired=expires, Params=params)
+    except Exception as e:
+        print("[COS] 签名失败 %s: %s" % (key, e))
+        return None
+
+
 # 确保目录存在
 UPLOAD_DIR.mkdir(exist_ok=True)
 OUTPUT_DIR.mkdir(exist_ok=True)
@@ -51,10 +137,19 @@ class TaskStore:
                     self._tasks = json.load(f)
             except:
                 self._tasks = {}
-    
+        elif cos_download(COS_TASKS_KEY, self.path):
+            # 本地没有(实例重启磁盘被清空) -> 从 COS 恢复任务记录
+            try:
+                with open(self.path, "r", encoding="utf-8") as f:
+                    self._tasks = json.load(f)
+                print("[COS] 已从云端恢复 %d 条任务记录" % len(self._tasks))
+            except:
+                self._tasks = {}
+
     def _save(self):
         with open(self.path, "w", encoding="utf-8") as f:
             json.dump(self._tasks, f, ensure_ascii=False, indent=2)
+        cos_upload(self.path, COS_TASKS_KEY)  # 同步到 COS, 重启不丢
     
     def get(self, task_id: str) -> dict:
         return self._tasks.get(task_id)
@@ -178,10 +273,14 @@ def _do_conversion(task_id: str, word_path: Path, bg_path: Optional[Path], outpu
         final_name = f"{task_id}.pptx"
         final_path = output_dir / final_name
         shutil.move(str(ppt_file), str(final_path))
-        
+
         # 获取文件大小
         file_size = final_path.stat().st_size
-        
+
+        # 上传到腾讯云 COS 持久化 (上传成功后本地副本可留可删, 下载走 COS 签名 URL)
+        cos_key = COS_PPT_PREFIX + final_name
+        cos_upload(final_path, cos_key)
+
         task_store.update(
             task_id,
             status="done",
@@ -380,16 +479,22 @@ async def download_file(filename: str):
         raise HTTPException(status_code=400, detail="非法文件名")
     
     file_path = OUTPUT_DIR / filename
-    if not file_path.exists():
-        raise HTTPException(status_code=404, detail="文件不存在")
-    
+
     # 找到对应的任务，获取原始文件名
     original_name = filename
     for task in task_store.list_all():
         if task.get("file") == filename:
             original_name = task["filename"].replace(".docx", "_课件.pptx").replace(".doc", "_课件.pptx")
             break
-    
+
+    if not file_path.exists():
+        # 本地文件丢失(实例重启) -> 重定向到腾讯云 COS 预签名下载地址
+        url = cos_presigned_url(COS_PPT_PREFIX + filename, original_name)
+        if url:
+            from fastapi.responses import RedirectResponse
+            return RedirectResponse(url)
+        raise HTTPException(status_code=404, detail="文件不存在")
+
     return FileResponse(
         file_path,
         filename=original_name,
@@ -404,11 +509,12 @@ async def delete_job(job_id: str):
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
     
-    # 删除输出文件
+    # 删除输出文件 (本地 + COS)
     if task.get("file"):
         output_path = OUTPUT_DIR / task["file"]
         if output_path.exists():
             output_path.unlink()
+        cos_delete(COS_PPT_PREFIX + task["file"])
     
     # 删除上传文件
     upload_pattern = UPLOAD_DIR / f"{job_id}_*"
