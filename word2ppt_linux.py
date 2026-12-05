@@ -223,8 +223,10 @@ def find_word_file():
             return files[int(s) - 1]
 
 def find_cover_image():
-    if os.path.isfile(COVER_IMAGE):
-        return COVER_IMAGE
+    # 动态检查当前 COVER_IMAGE 值（可能被外部修改）
+    cover = globals().get('COVER_IMAGE', 'cover-bg.jpg')
+    if os.path.isfile(cover):
+        return cover
     for f in sorted(glob.glob('cover*.*') + glob.glob('封面*.*')):
         if f.lower().endswith(('.png', '.jpg', '.jpeg')):
             return f
