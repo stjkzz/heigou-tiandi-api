@@ -112,7 +112,20 @@ class CoverInfo(BaseModel):
     url: str
 
 # ============ 转换核心 ============
+import threading
+
+# 全局转换锁: Render 免费版只有 512MB 内存, chromium 渲染较吃内存,
+# 串行执行避免多个任务并发把内存打爆导致进程被 OOM 杀掉
+CONVERT_LOCK = threading.Lock()
+
+
 def run_conversion(task_id: str, word_path: Path, bg_path: Optional[Path], output_dir: Path):
+    """串行执行转换 (带全局锁)"""
+    with CONVERT_LOCK:
+        _do_conversion(task_id, word_path, bg_path, output_dir)
+
+
+def _do_conversion(task_id: str, word_path: Path, bg_path: Optional[Path], output_dir: Path):
     """在独立进程中运行转换"""
     import subprocess
     
@@ -195,6 +208,11 @@ def run_conversion(task_id: str, word_path: Path, bg_path: Optional[Path], outpu
 # ============ FastAPI 应用 ============
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # 服务重启后(崩溃/部署), 把残留的 queued/running 任务标记为失败,
+    # 避免前端无限轮询永远卡在"生成中"
+    for t in task_store.list_all():
+        if t.get("status") in ("queued", "running"):
+            task_store.update(t["id"], status="failed", msg="服务重启，请重新提交")
     yield
 
 app = FastAPI(

@@ -25,8 +25,14 @@ RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
 # 验证安装
 RUN pandoc --version && marp --version && convert --version
 
-# marp 生成 PPTX 需要浏览器；容器内以 root 运行时 marp-cli 会自动加 --no-sandbox
-ENV CHROME_PATH=/usr/bin/chromium
+# marp 生成 PPTX 需要浏览器。
+# 用 chrome-headless-shell 替代完整 chromium 做渲染, 内存占用明显更低
+# (Render 免费版只有 512MB); chromium 包保留是为了提供 chrome 运行所需的系统动态库。
+# 容器内以 root 运行时 marp-cli 会自动加 --no-sandbox。
+RUN npx -y @puppeteer/browsers install chrome-headless-shell@stable --path /opt/browsers \
+    && ln -s /opt/browsers/chrome-headless-shell/*/chrome-headless-shell-linux64/chrome-headless-shell \
+       /usr/local/bin/chrome-headless-shell
+ENV CHROME_PATH=/usr/local/bin/chrome-headless-shell
 
 # 设置工作目录
 WORKDIR /app
