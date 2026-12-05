@@ -1,0 +1,398 @@
+# -*- coding: utf-8 -*-
+"""
+黑狗天地 - Word 转 PPT API 服务
+FastAPI + 异步任务队列
+接口对齐前端代码规范
+"""
+import os
+import sys
+import uuid
+import shutil
+import glob
+import json
+import asyncio
+from pathlib import Path
+from datetime import datetime
+from typing import Optional, List
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, File, UploadFile, Form, HTTPException, BackgroundTasks
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+# 把脚本所在目录加到路径
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+# ============ 配置 ============
+UPLOAD_DIR = Path("uploads")
+OUTPUT_DIR = Path("outputs")
+BG_DIR = Path("backgrounds")
+TASKS_FILE = Path("tasks.json")
+MAX_FILE_SIZE = 5 * 1024 * 1024  # 5MB
+ALLOWED_BG = {".jpg", ".jpeg", ".png", ".webp"}
+
+# 确保目录存在
+UPLOAD_DIR.mkdir(exist_ok=True)
+OUTPUT_DIR.mkdir(exist_ok=True)
+BG_DIR.mkdir(exist_ok=True)
+
+# ============ 任务存储 ============
+class TaskStore:
+    def __init__(self, path: Path):
+        self.path = path
+        self._tasks = {}
+        self._load()
+    
+    def _load(self):
+        if self.path.exists():
+            try:
+                with open(self.path, "r", encoding="utf-8") as f:
+                    self._tasks = json.load(f)
+            except:
+                self._tasks = {}
+    
+    def _save(self):
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump(self._tasks, f, ensure_ascii=False, indent=2)
+    
+    def get(self, task_id: str) -> dict:
+        return self._tasks.get(task_id)
+    
+    def list_all(self) -> List[dict]:
+        return list(self._tasks.values())
+    
+    def create(self, task_id: str, filename: str, bg_name: str = "") -> dict:
+        task = {
+            "id": task_id,
+            "title": filename.replace(".docx", "").replace(".doc", ""),
+            "filename": filename,
+            "bg_name": bg_name,
+            "status": "queued",  # queued / running / done / failed
+            "progress": 0,
+            "msg": "排队中...",
+            "file": None,
+            "cover": None,
+            "size": 0,
+            "time": datetime.now().strftime("%m-%d %H:%M"),
+            "created_at": datetime.now().isoformat(),
+            "completed_at": None,
+            "error": None
+        }
+        self._tasks[task_id] = task
+        self._save()
+        return task
+    
+    def update(self, task_id: str, **kwargs):
+        if task_id in self._tasks:
+            self._tasks[task_id].update(kwargs)
+            self._save()
+    
+    def delete(self, task_id: str):
+        if task_id in self._tasks:
+            del self._tasks[task_id]
+            self._save()
+
+task_store = TaskStore(TASKS_FILE)
+
+# ============ Pydantic 模型 ============
+class JobResponse(BaseModel):
+    id: str
+    title: str
+    filename: str
+    status: str
+    msg: Optional[str] = None
+    file: Optional[str] = None
+    cover: Optional[str] = None
+    size: int = 0
+    time: str
+
+class CoverInfo(BaseModel):
+    name: str
+    url: str
+
+# ============ 转换核心 ============
+def run_conversion(task_id: str, word_path: Path, bg_path: Optional[Path], output_dir: Path):
+    """在独立进程中运行转换"""
+    import subprocess
+    
+    task_store.update(task_id, status="running", progress=20, msg="正在解析 Word 文件...")
+    
+    # 创建临时工作目录
+    work_dir = output_dir / task_id
+    work_dir.mkdir(exist_ok=True)
+    
+    try:
+        # 复制文件到工作目录
+        word_copy = work_dir / word_path.name
+        shutil.copy2(word_path, word_copy)
+        
+        # 复制背景图作为 cover-bg.jpg
+        if bg_path and bg_path.exists():
+            shutil.copy2(bg_path, work_dir / "cover-bg.jpg")
+        
+        # 运行转换脚本
+        task_store.update(task_id, progress=40, msg="正在转换内容...")
+        
+        convert_script = Path(__file__).parent / "convert_worker.py"
+        
+        result = subprocess.run(
+            [sys.executable, str(convert_script), str(word_copy), str(work_dir)],
+            capture_output=True,
+            text=True,
+            timeout=120
+        )
+        
+        if result.returncode != 0:
+            raise Exception(f"转换失败: {result.stderr}")
+        
+        # 查找生成的 PPT
+        ppt_files = list(work_dir.glob("*_课件.pptx"))
+        if not ppt_files:
+            raise Exception("未找到生成的 PPT 文件")
+        
+        ppt_file = ppt_files[0]
+        
+        # 移动到输出目录，用任务ID命名
+        final_name = f"{task_id}.pptx"
+        final_path = output_dir / final_name
+        shutil.move(str(ppt_file), str(final_path))
+        
+        # 获取文件大小
+        file_size = final_path.stat().st_size
+        
+        task_store.update(
+            task_id,
+            status="done",
+            progress=100,
+            msg="转换完成",
+            file=final_name,
+            size=file_size,
+            completed_at=datetime.now().isoformat()
+        )
+        
+    except Exception as e:
+        task_store.update(
+            task_id,
+            status="failed",
+            msg=str(e)[:100],
+            error=str(e),
+            completed_at=datetime.now().isoformat()
+        )
+    finally:
+        # 清理工作目录
+        if work_dir.exists():
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+# ============ FastAPI 应用 ============
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    yield
+
+app = FastAPI(
+    title="黑狗天地 - Word 转 PPT API",
+    description="Word 数学题转 PPT 在线服务",
+    version="1.0.0",
+    lifespan=lifespan
+)
+
+# CORS：只放行你的 GitHub Pages 域名
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "https://stjkzz.github.io",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:5500",
+        "http://127.0.0.1:5500"
+    ],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["*"],
+)
+
+# ============ API 路由（对齐前端代码） ============
+
+@app.get("/")
+async def root():
+    return {"message": "黑狗天地 Word 转 PPT API", "version": "1.0.0"}
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+# 1. 取背景图池（前端调用 /api/covers）
+@app.get("/api/covers")
+async def get_covers():
+    """获取可用的背景图列表"""
+    covers = []
+    for f in sorted(BG_DIR.iterdir()):
+        if f.suffix.lower() in ALLOWED_BG:
+            covers.append({
+                "name": f.stem,
+                "url": f"/api/covers/{f.name}"
+            })
+    return {"covers": covers}
+
+# 获取背景图文件
+@app.get("/api/covers/{filename}")
+async def get_cover_image(filename: str):
+    file_path = BG_DIR / filename
+    if not file_path.exists() or file_path.suffix.lower() not in ALLOWED_BG:
+        raise HTTPException(status_code=404, detail="背景图不存在")
+    return FileResponse(file_path)
+
+# 2. 提交任务（前端调用 POST /api/jobs）
+@app.post("/api/jobs")
+async def create_job(
+    file: UploadFile = File(...),
+    cover: Optional[UploadFile] = File(None),
+    cover_url: Optional[str] = Form(None)
+):
+    """提交 Word 转 PPT 任务"""
+    
+    # 读取文件内容
+    content = await file.read()
+    if len(content) > MAX_FILE_SIZE:
+        raise HTTPException(status_code=413, detail="文件超过 5MB 限制")
+    
+    # 检查文件类型
+    if not file.filename.lower().endswith((".docx", ".doc")):
+        raise HTTPException(status_code=400, detail="只支持 .docx 或 .doc 格式")
+    
+    # 生成任务 ID
+    task_id = str(uuid.uuid4())[:8]
+    
+    # 保存上传的文件
+    upload_path = UPLOAD_DIR / f"{task_id}_{file.filename}"
+    with open(upload_path, "wb") as f:
+        f.write(content)
+    
+    # 处理背景图
+    bg_path = None
+    bg_name = ""
+    
+    if cover and cover.filename:
+        # 用户上传了自定义封面
+        bg_content = await cover.read()
+        bg_ext = Path(cover.filename).suffix.lower()
+        if bg_ext not in ALLOWED_BG:
+            raise HTTPException(status_code=400, detail="封面图只支持 jpg/png/webp")
+        bg_name = f"custom_{task_id}{bg_ext}"
+        bg_path = BG_DIR / bg_name
+        with open(bg_path, "wb") as f:
+            f.write(bg_content)
+    elif cover_url:
+        # 用户选择了预设封面 URL
+        # 从 URL 提取文件名
+        bg_name = cover_url.split("/")[-1].split("?")[0]
+        bg_path = BG_DIR / bg_name
+        if not bg_path.exists():
+            # 尝试找不带扩展名的
+            for ext in ALLOWED_BG:
+                candidate = BG_DIR / f"{bg_name}{ext}"
+                if candidate.exists():
+                    bg_path = candidate
+                    bg_name = candidate.name
+                    break
+    
+    # 创建任务
+    task = task_store.create(task_id, file.filename, bg_name)
+    
+    # 启动后台转换
+    asyncio.create_task(
+        asyncio.to_thread(run_conversion, task_id, upload_path, bg_path, OUTPUT_DIR)
+    )
+    
+    return {"job_id": task_id, "status": "queued"}
+
+# 3. 查状态（前端调用 GET /api/jobs/{id}）
+@app.get("/api/jobs/{job_id}")
+async def get_job_status(job_id: str):
+    """查询任务状态"""
+    task = task_store.get(job_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {
+        "id": task["id"],
+        "title": task["title"],
+        "status": task["status"],
+        "msg": task.get("msg", ""),
+        "file": task.get("file"),
+        "cover": task.get("cover"),
+        "size": task.get("size", 0),
+        "time": task["time"]
+    }
+
+# 4. 取记录（前端调用 GET /api/jobs）
+@app.get("/api/jobs")
+async def list_jobs():
+    """获取最近的任务列表"""
+    tasks = task_store.list_all()
+    tasks.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    
+    jobs = []
+    for t in tasks:
+        jobs.append({
+            "id": t["id"],
+            "title": t["title"],
+            "status": t["status"],
+            "msg": t.get("msg", ""),
+            "file": t.get("file"),
+            "cover": t.get("cover"),
+            "size": t.get("size", 0),
+            "time": t["time"]
+        })
+    return {"jobs": jobs}
+
+# 5. 下文件（前端调用 GET /download/{file}）
+@app.get("/download/{filename}")
+async def download_file(filename: str):
+    """下载生成的 PPT 文件"""
+    # 安全检查：只允许下载 outputs 目录下的 .pptx 文件
+    if ".." in filename or not filename.endswith(".pptx"):
+        raise HTTPException(status_code=400, detail="非法文件名")
+    
+    file_path = OUTPUT_DIR / filename
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="文件不存在")
+    
+    # 找到对应的任务，获取原始文件名
+    original_name = filename
+    for task in task_store.list_all():
+        if task.get("file") == filename:
+            original_name = task["filename"].replace(".docx", "_课件.pptx").replace(".doc", "_课件.pptx")
+            break
+    
+    return FileResponse(
+        file_path,
+        filename=original_name,
+        media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    )
+
+# 删除任务
+@app.delete("/api/jobs/{job_id}")
+async def delete_job(job_id: str):
+    """删除任务和关联文件"""
+    task = task_store.get(job_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    
+    # 删除输出文件
+    if task.get("file"):
+        output_path = OUTPUT_DIR / task["file"]
+        if output_path.exists():
+            output_path.unlink()
+    
+    # 删除上传文件
+    upload_pattern = UPLOAD_DIR / f"{job_id}_*"
+    for f in glob.glob(str(upload_pattern)):
+        os.remove(f)
+    
+    task_store.delete(job_id)
+    return {"success": True, "message": "已删除"}
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", 8000)))
